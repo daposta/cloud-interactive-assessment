@@ -10,7 +10,8 @@ WORKDIR /app
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir \
     "fastapi>=0.110" "uvicorn[standard]>=0.27" "sqlalchemy[asyncio]>=2.0" \
-    "aiosqlite>=0.19" "httpx>=0.26" "pydantic>=2.5"
+    "aiosqlite>=0.19" "httpx>=0.26" "pydantic>=2.5" \
+    "python-multipart>=0.0.9"
 
 COPY src ./src
 

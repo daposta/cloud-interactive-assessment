@@ -96,6 +96,103 @@ class Driver:
         return r.json()["available_kobo"] if r.status_code == 200 else -1
 
 
+class PreflightError(Exception):
+    """The service cannot be driven. Reported once, not eleven times."""
+
+
+def preflight(d: Driver) -> None:
+    """Check the service is up and the credentials work, before any scenario.
+
+    Without this, an unreachable service or a mistyped key produces one failure
+    per scenario - eleven identical ConnectErrors and eleven duplicate lines in
+    the summary - which buries the single fact that matters.
+    """
+    try:
+        health = httpx.get(f"{d.base}/health", timeout=5)
+    except httpx.ConnectError as exc:
+        raise PreflightError(
+            f"nothing is listening on {d.base}\n\n"
+            f"  Start it:      docker compose up          (the whole system)\n"
+            f"                 make run                   (this service alone)\n\n"
+            f"  If you just started compose, give it a few seconds - the\n"
+            f"  container reports healthy only once it is accepting requests:\n"
+            f"                 docker compose ps"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise PreflightError(f"could not reach {d.base}: {exc}") from exc
+
+    if health.status_code != 200:
+        raise PreflightError(f"{d.base}/health returned {health.status_code}, expected 200")
+
+    # The vending key: used to read /vends and to set up agents.
+    r = httpx.get(f"{d.base}/vends?limit=1", headers=d.api, timeout=10)
+    if r.status_code == 401:
+        raise PreflightError(
+            "the vending API key was rejected (401).\n\n"
+            "  --api-key must match API_KEY on the running service.\n"
+            "  Under compose that comes from .env:\n"
+            "                 grep '^API_KEY=' .env"
+        )
+
+    # The ops key: used for the ledger checks after every scenario.
+    r = httpx.get(f"{d.base}/ops/trial-balance", headers=d.ops, timeout=10)
+    if r.status_code == 401:
+        raise PreflightError(
+            "the ops API key was rejected (401).\n\n"
+            "  --ops-key must match OPS_API_KEY, which is deliberately a\n"
+            "  different secret from API_KEY:\n"
+            "                 grep '^OPS_API_KEY=' .env"
+        )
+
+    # The gateway secret, if the service is enforcing one.
+    probe = {
+        "sessionId": f"preflight-{uuid.uuid4().hex[:8]}",
+        "serviceCode": "*384#",
+        "phoneNumber": SUBSCRIBER,
+        "text": "",
+    }
+    headers = {"X-USSD-Secret": d.secret} if d.secret else {}
+    r = httpx.post(f"{d.base}/ussd", data=probe, headers=headers, timeout=10)
+    if r.status_code == 401:
+        raise PreflightError(
+            "the USSD gateway secret was rejected (401).\n\n"
+            "  --ussd-secret must match USSD_SHARED_SECRET on the service.\n"
+            "  If the service has none configured, omit the flag entirely:\n"
+            "                 grep '^USSD_SHARED_SECRET=' .env"
+        )
+    if r.status_code == 404:
+        raise PreflightError(
+            "POST /ussd returned 404 - the running service has no USSD endpoint.\n\n"
+            "  It is almost certainly an image built before the channel existed:\n"
+            "                 docker compose up -d --build vending\n\n"
+            "  Confirm what is actually running:\n"
+            "                 docker compose exec vending python -c \\\n"
+            "                   \"import src.main as m; "
+            "print('/ussd' in {r.path for r in m.app.routes})\""
+        )
+    if r.status_code != 200:
+        raise PreflightError(f"POST /ussd returned {r.status_code}, expected 200")
+
+    # The subscriber needs float, or every vend scenario fails for the wrong reason.
+    balance = d.balance_kobo()
+    if balance < 0:
+        raise PreflightError(
+            f"the subscriber MSISDN-{SUBSCRIBER} is not registered.\n\n"
+            f"  curl -X POST {d.base}/agents \\\n"
+            f"    -H \"X-API-Key: $API_KEY\" -H 'content-type: application/json' \\\n"
+            f"    -d '{{\"agent_id\":\"MSISDN-{SUBSCRIBER}\",\"name\":\"Subscriber\"}}'"
+        )
+    needed = AMOUNT_NAIRA * 100 * 20  # enough for every scenario
+    if balance < needed:
+        raise PreflightError(
+            f"MSISDN-{SUBSCRIBER} has {balance / 100:,.2f} but the scenarios need "
+            f"at least {needed / 100:,.2f}.\n\n"
+            f"  curl -X POST {d.base}/agents/MSISDN-{SUBSCRIBER}/topup \\\n"
+            f"    -H \"X-API-Key: $API_KEY\" -H 'content-type: application/json' \\\n"
+            f"    -d '{{\"amount_kobo\": {needed * 5}}}'"
+        )
+
+
 def sid(tag: str) -> str:
     return f"AT-{tag}-{uuid.uuid4().hex[:10]}"
 
@@ -245,6 +342,14 @@ def main() -> int:
         return 2
 
     d = Driver(args.base, args.api_key, args.ops_key, args.ussd_secret, args.verbose)
+
+    try:
+        preflight(d)
+    except PreflightError as exc:
+        # One clear failure, not one per scenario.
+        print(f"cannot drive {args.base}\n\n  {exc}\n")
+        return 2
+
     print(f"driving {args.base}/ussd  ({len(chosen)} scenario(s))\n")
 
     results = []

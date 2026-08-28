@@ -10,6 +10,10 @@ dependencies = [
     "aiosqlite>=0.19",
     "httpx>=0.26",
     "pydantic>=2.5",
+    # Required by FastAPI to parse form-encoded bodies. The USSD gateway posts
+    # application/x-www-form-urlencoded, so without this /ussd fails at import
+    # and the service will not start at all.
+    "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]
