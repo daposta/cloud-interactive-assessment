@@ -354,16 +354,32 @@ make test        # everything
 make test-fast   # skips the one that boots a real server
 ```
 
-### The USSD scenarios
+### The USSD channel
+
+Two ways, and they cover different things.
+
+**In-process — no running service needed:**
 
 ```bash
-python ussd-gateway/driver.py --scenario all \\
-  --api-key "$API_KEY" --ops-key "$OPS_API_KEY" --ussd-secret "$USSD_SHARED_SECRET"
+make ussd-test        # tests/test_ussd.py + tests/test_ussd_security.py
 ```
 
-Eleven scenarios against a running service, each followed by a ledger check. See
-[Driving it](#driving-it) for what each one forces. `tests/test_ussd.py` covers
-the same ground in-process, plus the state machine on its own with no database.
+36 tests: the whole menu, gateway retries, double taps, a slow operator, lost
+and expired sessions, the credential, and the state machine on its own with no
+database at all.
+
+**Against a running service, the way a gateway does it:**
+
+```bash
+make ussd                        # all 11 scenarios
+make ussd SCENARIO=double_tap    # just one
+make ussd VERBOSE=1              # show every callback and reply
+```
+
+Real sockets, real form encoding, real concurrency, and a ledger check after
+each scenario. `make ussd` reads the keys from `.env`, so run `make keys >> .env`
+first and start the service. See [Driving it](#driving-it) for what each scenario
+forces.
 
 ### The duplicate-vend test
 
@@ -898,6 +914,76 @@ allowlist. That is a decision rather than an oversight — a gateway that cannot
 present a credential has to be restricted by network, and refusing to start would
 leave a service that cannot be integrated at all. The service warns loudly at
 startup when none is configured.
+
+### Starting it
+
+`/ussd` is part of the same service — there is nothing extra to run. It needs one
+variable beyond the usual set:
+
+```bash
+USSD_SHARED_SECRET=$(openssl rand -hex 16)     # or leave unset; see below
+```
+
+```bash
+docker compose up                               # the whole system
+make run                                        # or locally, defaults applied
+```
+
+**A subscriber must have float before they can vend.** They are identified by
+their number, prefixed to form an agent id — `2348031234567` becomes
+`MSISDN-2348031234567` (`USSD_AGENT_PREFIX`). Create and fund it once:
+
+```bash
+curl -X POST localhost:8000/agents \
+  -H "X-API-Key: $API_KEY" -H 'content-type: application/json' \
+  -d '{"agent_id":"MSISDN-2348031234567","name":"Subscriber"}'
+
+curl -X POST localhost:8000/agents/MSISDN-2348031234567/topup \
+  -H "X-API-Key: $API_KEY" -H 'content-type: application/json' \
+  -d '{"amount_kobo":1000000}'
+```
+
+Without it the menu still walks, and the confirm step ends with
+`END Your balance is NGN 0.00. You need NGN 500.00 for this. Please top up.`
+
+### Trying it by hand
+
+Five callbacks, one per keypress, each carrying the whole input history. The
+`sessionId` is yours to invent; reuse it across the five, and change it to dial
+again.
+
+```bash
+S=AT-$RANDOM                      # one session
+U=$USSD_SHARED_SECRET             # omit -H if no secret is configured
+
+ussd() {
+  curl -s -X POST localhost:8000/ussd -H "X-USSD-Secret: $U" \
+    -d "sessionId=$S" -d 'serviceCode=*384#' \
+    -d 'phoneNumber=2348031234567' --data-urlencode "text=$1"
+  echo
+}
+
+ussd ''                           # CON Welcome to Airtime / 1. Buy airtime ...
+ussd '1'                          # CON Enter the number to top up ...
+ussd '1*08079998877'              # CON Enter amount in naira
+ussd '1*08079998877*500'          # CON Send NGN 500.00 airtime to ... 1. Confirm
+ussd '1*08079998877*500*1'        # END Airtime sent to 2348079998877 ...
+```
+
+Two worth trying deliberately:
+
+```bash
+ussd '1*08079998877*500*1'        # the same confirm again -> identical screen,
+                                  # and still exactly one vend
+ussd '1*08079998877*500*2'        # cancel instead -> END Cancelled. Nothing charged.
+```
+
+Then check the books, which is the real test of any of it:
+
+```bash
+curl -s localhost:8000/vends -H "X-API-Key: $API_KEY"
+curl -s localhost:8000/ops/trial-balance -H "X-API-Key: $OPS_API_KEY"
+```
 
 ### Driving it
 

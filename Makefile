@@ -1,4 +1,4 @@
-.PHONY: install test test-fast run lint docker up down logs trace keys
+.PHONY: install test test-fast run lint docker up down logs trace keys ussd ussd-test
 
 install:
 	uv pip install --system -e ".[dev]" 2>/dev/null || pip install -e ".[dev]"
@@ -15,6 +15,22 @@ test-fast:
 # GATEWAY_BUDGET_SECONDS are supplied - see "Required variables" in the README.
 run:
 	APP_ENV=development uvicorn src.main:app --reload --port 8000
+
+# Drive the USSD endpoint through every scenario, against a running service.
+#   make ussd                       all scenarios
+#   make ussd SCENARIO=double_tap   just one
+# Reads the keys from .env, so `make keys >> .env` first.
+ussd:
+	@set -a; [ -f .env ] && . ./.env; set +a; \
+	python3 ussd-gateway/driver.py \
+		--scenario "$(or $(SCENARIO),all)" \
+		--base "$(or $(BASE),http://localhost:8000)" \
+		--api-key "$$API_KEY" --ops-key "$$OPS_API_KEY" \
+		--ussd-secret "$$USSD_SHARED_SECRET" $(if $(VERBOSE),--verbose,)
+
+# Just the USSD tests, in-process. No running service needed.
+ussd-test:
+	python3 -m pytest tests/test_ussd.py tests/test_ussd_security.py -v
 
 # Two fresh keys, ready to paste into .env.
 keys:
