@@ -105,8 +105,11 @@ async def post(session: AsyncSession, transfer: TransferDraft) -> str:
             # Do not roll back here - the caller's session_scope owns the
             # transaction and will abort the whole command atomically.
             if entry.account.startswith("agent_float:"):
+                # Deliberately sparse: this transaction has already failed, so
+                # the balance cannot be read here. SubmitVendHandler catches
+                # this and adds the numbers from a fresh session.
                 raise InsufficientFloat(
-                    "agent float cannot cover this transfer",
+                    "agent float cannot cover this vend",
                     account=entry.account,
                     required_kobo=entry.amount.kobo,
                 ) from exc

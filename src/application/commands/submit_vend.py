@@ -23,7 +23,7 @@ from src.application.commands.agents import require_agent
 from src.application.commands.dispatch import VendDispatcher
 from src.core.bus import Command
 from src.core.deadline import Deadline
-from src.core.errors import ValidationError
+from src.core.errors import InsufficientFloat, ValidationError
 from src.core.ids import new_id
 from src.core.logging import bound, mask_msisdn
 from src.core.money import Money
@@ -95,9 +95,16 @@ class SubmitVendHandler:
             client_reference=client_reference,
             msisdn=mask_msisdn(msisdn),
         ):
-            reserved = await self._reserve(
-                command.agent_id, msisdn, amount, client_reference, request_hash
-            )
+            try:
+                reserved = await self._reserve(
+                    command.agent_id, msisdn, amount, client_reference, request_hash
+                )
+            except InsufficientFloat as exc:
+                # Re-raise with the actual numbers. "Insufficient" on its own
+                # sends an agent to go and look; "you have 0.00 and this needs
+                # 500.00" tells them to top up, which is the whole content of
+                # the answer.
+                raise await self._explain_shortfall(command.agent_id, amount) from exc
 
             if reserved.replayed:
                 # The original request already exists. Do not call the operator
@@ -238,6 +245,41 @@ class SubmitVendHandler:
                 },
             )
             return SubmitVendResult(vend_id=vend_id, status=row.status, replayed=False)
+
+    async def _explain_shortfall(self, agent_id: str, amount: Money) -> InsufficientFloat:
+        """Build the error the caller actually needs, reading a fresh balance.
+
+        The reservation's transaction has been rolled back by the time we get
+        here, so the balance is read separately. A slightly stale number in an
+        error message is fine; a message with no number in it is not.
+        """
+        async with session_scope(self._sessionmaker) as session:
+            available_kobo = await ledger_repo.balance(
+                session, ledger_rules.agent_float(agent_id)
+            )
+
+        available = Money(max(available_kobo, 0))
+        shortfall = Money(max(amount.kobo - available.kobo, 0))
+        logger.info(
+            "vend refused: not enough float",
+            extra={
+                "agent_id": agent_id,
+                "available_kobo": available.kobo,
+                "required_kobo": amount.kobo,
+                "shortfall_kobo": shortfall.kobo,
+            },
+        )
+        return InsufficientFloat(
+            f"agent {agent_id} has {available} available; this vend needs {amount}",
+            agent_id=agent_id,
+            available_kobo=available.kobo,
+            available=available.naira,
+            required_kobo=amount.kobo,
+            required=amount.naira,
+            shortfall_kobo=shortfall.kobo,
+            shortfall=shortfall.naira,
+            remedy=f"POST /agents/{agent_id}/topup",
+        )
 
     async def _read_back_race_winner(
         self, agent_id: str, client_reference: str

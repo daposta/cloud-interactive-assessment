@@ -41,7 +41,20 @@ async def test_insufficient_float_is_refused_and_moves_nothing(client, funded_ag
     )
 
     assert r.status_code == 402
-    assert r.json()["code"] == "insufficient_float"
+    body = r.json()
+    assert body["code"] == "insufficient_float"
+
+    # The error must carry the numbers, not just the verdict. "Insufficient"
+    # alone sends an agent to go and look; the shortfall tells them to top up.
+    ctx = body["context"]
+    assert ctx["available_kobo"] == Money.from_naira(100).kobo
+    assert ctx["required_kobo"] == Money.from_naira(500).kobo
+    assert ctx["shortfall_kobo"] == Money.from_naira(400).kobo
+    assert ctx["available"] == "100.00"
+    assert ctx["required"] == "500.00"
+    assert ctx["shortfall"] == "400.00"
+    assert ctx["remedy"] == f"POST /agents/{agent}/topup"
+    assert "100.00" in body["message"] and "500.00" in body["message"]
     assert operator.deliver_calls == [], "never call the operator on money we do not have"
     assert await balance_of(client, agent) == Money.from_naira(100).kobo
     assert (await client.get("/vends")).json()["count"] == 0, "no vend record is left behind"

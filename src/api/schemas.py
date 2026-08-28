@@ -120,15 +120,44 @@ ClientReference = Annotated[
 
 # -- requests ------------------------------------------------------------
 class RegisterAgentRequest(StrictRequest):
+    """Register an agent.
+
+    `agent_id` carries AGENT_ID: 1-64 chars, `^[A-Za-z0-9][A-Za-z0-9._-]*$`.
+    """
+
     agent_id: AgentId
     name: str = Field(min_length=1, max_length=200, examples=["Ada's Kiosk, Yaba"])
 
 
 class TopUpRequest(StrictRequest):
+    """Credit an agent's float.
+
+    `amount_kobo` carries Kobo: StrictInt, `> 0`, `<= 2**53 - 1`.
+    """
+
     amount_kobo: Kobo = Field(examples=[10_000_00])
 
 
 class SubmitVendRequest(StrictRequest):
+    r"""Vend airtime.
+
+    The constraints are in the type aliases rather than on the fields below, so
+    that a body and a path parameter cannot drift apart. Spelled out, because a
+    reader should not have to go and look:
+
+        agent_id          1-64 chars, ``^[A-Za-z0-9][A-Za-z0-9._-]*$``.
+                          No colon: it becomes ``agent_float:{id}`` in the ledger.
+        msisdn            7-20 chars, ``^\+?[0-9][0-9 ()-]*$``. Normalised to
+                          E.164 in the domain; this only rejects non-numbers.
+        amount_kobo       StrictInt, ``> 0``, ``<= 2**53 - 1``. Never zero, never
+                          negative, never a float or a bool. The MIN/MAX vend
+                          limits are configuration and live in the handler.
+        client_reference  1-128 printable ASCII. The idempotency key.
+
+    Inherited from StrictRequest: unknown fields are rejected rather than
+    dropped, and whitespace-only strings collapse to empty and fail min_length.
+    """
+
     agent_id: AgentId
     msisdn: Msisdn
     amount_kobo: Kobo = Field(examples=[500_00])
