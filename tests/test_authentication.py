@@ -81,18 +81,25 @@ async def test_the_route_table_here_covers_every_real_route(app):
         for m in getattr(r, "methods", set())
         if m in {"GET", "POST"}
     }
+    # Reachable without an API key, on purpose.
     open_by_design = {
+        # An orchestrator must be able to ask without a credential.
         ("get", "/health"),
+        # Every route they describe is behind a key anyway.
         ("get", "/docs"),
         ("get", "/redoc"),
         ("get", "/openapi.json"),
         ("get", "/docs/oauth2-redirect"),
     }
+    # Protected, but by a *different* credential: a gateway is configured with
+    # a URL and usually cannot attach headers, so /ussd carries its own secret.
+    # Exercised in tests/test_ussd_security.py.
+    guarded_elsewhere = {("post", "/ussd")}
     covered = {
         (m, p.replace("vnd_x", "{vend_id}").replace("AGT-1", "{agent_id}"))
         for m, p, _ in ALL_ROUTES
     }
-    uncovered = declared - open_by_design - covered
+    uncovered = declared - open_by_design - guarded_elsewhere - covered
     assert not uncovered, f"routes not checked for authentication: {sorted(uncovered)}"
 
 

@@ -116,6 +116,23 @@ class Settings:
         default_factory=lambda: _float("SUBSCRIBER_DEADLINE_SECONDS", 6.0)
     )
 
+    # -- USSD channel ------------------------------------------------------
+    # How long a subscriber may pause between keypresses before the session is
+    # considered abandoned. Real gateways cut the session near 180s; this is the
+    # window in which we will still resume one.
+    ussd_session_ttl_seconds: int = field(
+        default_factory=lambda: _int("USSD_SESSION_TTL_SECONDS", 120)
+    )
+    # Optional shared secret for /ussd, as a header or ?key= query parameter.
+    # Empty means the endpoint is open, which is only safe behind an IP
+    # allowlist - the service warns about it at startup.
+    ussd_shared_secret: str = field(default_factory=lambda: os.getenv("USSD_SHARED_SECRET", ""))
+    # Subscribers are identified by their MSISDN; this prefixes it to form the
+    # agent id that holds their float.
+    ussd_agent_prefix: str = field(
+        default_factory=lambda: os.getenv("USSD_AGENT_PREFIX", "MSISDN-")
+    )
+
     # -- operator --------------------------------------------------------
     # Base URL of the operator service provided by the scaffold.
     operator_base_url: str = field(

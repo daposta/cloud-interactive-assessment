@@ -76,3 +76,26 @@ async def require_ops_key(request: Request, presented: str | None = Depends(_hea
     same authority as being able to declare one delivered.
     """
     _check(presented, _settings(request).ops_api_key, scope="ops")
+
+
+USSD_SECRET_HEADER = "X-USSD-Secret"
+_ussd_header = APIKeyHeader(name=USSD_SECRET_HEADER, auto_error=False)
+
+
+async def require_ussd_secret(
+    request: Request, presented: str | None = Depends(_ussd_header)
+) -> None:
+    """Guard /ussd, if a secret is configured.
+
+    Accepts the secret as a header **or** a ``?key=`` query parameter, because a
+    gateway is configured with a URL and many cannot attach arbitrary headers.
+
+    When no secret is configured the endpoint is open. That is a real choice
+    rather than an oversight: a gateway that cannot present a credential has to
+    be restricted by network, and refusing to start would leave a service that
+    cannot be integrated at all. The service warns about it at startup.
+    """
+    expected = _settings(request).ussd_shared_secret
+    if not expected:
+        return
+    _check(presented or request.query_params.get("key"), expected, scope="ussd")

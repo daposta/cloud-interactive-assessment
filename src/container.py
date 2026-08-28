@@ -16,6 +16,7 @@ from src.application.commands import agents as agent_cmds
 from src.application.commands import manual as manual_cmds
 from src.application.commands import reconcile as reconcile_cmds
 from src.application.commands import submit_vend as submit_cmds
+from src.application.commands import ussd as ussd_cmds
 from src.application.commands.dispatch import VendDispatcher
 from src.application.commands.outcomes import ResolutionPolicy
 from src.application.ports.operator import OperatorClient
@@ -71,17 +72,25 @@ def build_container(settings: Settings, operator: OperatorClient) -> Container:
         batch_size=settings.reconcile_batch_size,
     )
 
+    submit_vend = submit_cmds.SubmitVendHandler(
+        sessionmaker,
+        dispatcher,
+        min_vend_kobo=settings.min_vend_kobo,
+        max_vend_kobo=settings.max_vend_kobo,
+        subscriber_deadline_seconds=settings.subscriber_deadline_seconds,
+    )
+
     commands = CommandBus()
     commands.register(agent_cmds.RegisterAgent, agent_cmds.RegisterAgentHandler(sessionmaker))
     commands.register(agent_cmds.CreditFloat, agent_cmds.CreditFloatHandler(sessionmaker))
+    commands.register(submit_cmds.SubmitVend, submit_vend)
     commands.register(
-        submit_cmds.SubmitVend,
-        submit_cmds.SubmitVendHandler(
+        ussd_cmds.UssdCallback,
+        ussd_cmds.UssdCallbackHandler(
             sessionmaker,
-            dispatcher,
-            min_vend_kobo=settings.min_vend_kobo,
-            max_vend_kobo=settings.max_vend_kobo,
-            subscriber_deadline_seconds=settings.subscriber_deadline_seconds,
+            submit_vend,
+            session_ttl_seconds=settings.ussd_session_ttl_seconds,
+            agent_id_prefix=settings.ussd_agent_prefix,
         ),
     )
     commands.register(reconcile_cmds.ReconcileVend, reconcile_one)

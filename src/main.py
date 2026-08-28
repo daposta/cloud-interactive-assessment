@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from src.api.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
-from src.api.routes import agents, ops, vends
+from src.api.routes import agents, ops, ussd, vends
 from src.application.ports.operator import OperatorClient
 from src.config import Settings, get_settings
 from src.container import build_container
@@ -86,6 +86,13 @@ def create_app(settings: Settings | None = None, operator: OperatorClient | None
                     settings.operator_base_url, settings.operator_ready_timeout_seconds
                 ),
                 name="operator-readiness-probe",
+            )
+
+        if not settings.ussd_shared_secret:
+            logger.warning(
+                "/ussd has no shared secret configured and is open; restrict it "
+                "by IP at the edge, or set USSD_SHARED_SECRET",
+                extra={"endpoint": "/ussd"},
             )
 
         if settings.reconciler_enabled:
@@ -191,6 +198,7 @@ def create_app(settings: Settings | None = None, operator: OperatorClient | None
     app.include_router(agents.router)
     app.include_router(vends.router)
     app.include_router(ops.router)
+    app.include_router(ussd.router)
 
     @app.get("/health", tags=["ops"])
     async def health() -> dict:

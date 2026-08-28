@@ -254,9 +254,7 @@ class SubmitVendHandler:
         error message is fine; a message with no number in it is not.
         """
         async with session_scope(self._sessionmaker) as session:
-            available_kobo = await ledger_repo.balance(
-                session, ledger_rules.agent_float(agent_id)
-            )
+            available_kobo = await ledger_repo.balance(session, ledger_rules.agent_float(agent_id))
 
         available = Money(max(available_kobo, 0))
         shortfall = Money(max(amount.kobo - available.kobo, 0))

@@ -264,6 +264,51 @@ class DomainEventRow(Base):
     )
 
 
+class UssdSession(Base):
+    """One subscriber's walk through the menu, held between callbacks.
+
+    Two columns carry the weight:
+
+    ``last_text`` / ``last_reply``
+        The input we last processed and exactly what we answered. A gateway
+        retry arrives with *identical* text, and a subscriber double-tapping
+        confirm produces the same thing. Replaying the stored reply is what
+        makes both harmless: the state machine is never re-run, so the vend on
+        the final step happens once.
+
+    ``vend_id``
+        Set when the confirm step vends. Its presence means this session has
+        already spent money, whatever arrives next.
+    """
+
+    __tablename__ = "ussd_sessions"
+    __table_args__ = (
+        Index("ix_ussd_expires", "expires_at"),
+        CheckConstraint("amount_kobo IS NULL OR amount_kobo > 0", name="ck_ussd_amount_positive"),
+    )
+
+    session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    msisdn: Mapped[str] = mapped_column(String(20), index=True)
+    service_code: Mapped[str] = mapped_column(String(32))
+
+    step: Mapped[str] = mapped_column(String(20))
+    recipient: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    amount_kobo: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    #: The vend this session created, if it got that far.
+    vend_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+
+    last_text: Mapped[str] = mapped_column(Text, default="")
+    last_reply: Mapped[str] = mapped_column(Text, default="")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+    #: When the subscriber is considered to have walked away.
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class VendReadModel(Base):
     """Query-side projection. The read API never touches ``vends``."""
 
