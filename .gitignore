@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local database files. The ledger lives here in development - never commit it.
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local configuration. Not in the repo - every variable is documented in the
+# README, with defaults, and the service runs with none of them set.
+.env
+.env.local
+.DS_Store
+.idea/
+.vscode/

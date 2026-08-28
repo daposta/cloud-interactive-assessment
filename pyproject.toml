@@ -1,0 +1,42 @@
+[project]
+name = "airtime-vending-service"
+version = "1.0.0"
+description = "Vends airtime through an unreliable telecom operator without losing track of a naira."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "sqlalchemy[asyncio]>=2.0",
+    "aiosqlite>=0.19",
+    "httpx>=0.26",
+    "pydantic>=2.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.3",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "slow: boots a real server; the strongest concurrency proof, a few seconds",
+]
+filterwarnings = ["error::DeprecationWarning:src.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C4", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests deliberately reach into internals to reconstruct crash states.
+"tests/*" = ["SLF001"]
+# Depends(...) in a default argument is how FastAPI declares dependencies.
+"src/api/routes/*" = ["B008"]

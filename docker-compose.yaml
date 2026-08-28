@@ -1,0 +1,97 @@
+# The whole system: the telecom operator and this service.
+#
+#     docker compose up
+#
+# The operator ships with the scaffold. Put it at ./operator and this file needs
+# no edits. If it lives elsewhere, or ships as an image, see OPERATOR_CONTEXT and
+# OPERATOR_IMAGE below - both are one environment variable, not a file change.
+
+services:
+  operator:
+    # Where the scaffold's operator is built from. Override without editing:
+    #   OPERATOR_CONTEXT=../scaffold/operator docker compose up
+    build:
+      context: ${OPERATOR_CONTEXT:-./operator}
+    # Tag it so a prebuilt image can be substituted instead:
+    #   OPERATOR_IMAGE=ghcr.io/example/operator:1.4 docker compose up
+    image: ${OPERATOR_IMAGE:-airtime-operator:local}
+    container_name: airtime-operator
+    ports:
+      - "${OPERATOR_PORT:-8080}:8080"
+    networks: [airtime]
+    restart: unless-stopped
+
+  vending:
+    build: .
+    image: airtime-vending:local
+    container_name: airtime-vending
+    depends_on:
+      # service_started, not service_healthy: we do not know the operator's
+      # health endpoint, and this service already handles an unreachable
+      # operator correctly. The readiness probe below closes the gap.
+      operator:
+        condition: service_started
+    ports:
+      - "${VENDING_PORT:-8000}:8000"
+    environment:
+      # Secrets. The `:?` form makes compose refuse to start with a message
+      # rather than substitute an empty string - there is deliberately no
+      # default, because a default API key is not a key.
+      # (the message cannot contain a colon - it would break YAML parsing)
+      API_KEY: ${API_KEY:?required and has no default - run "make keys"}
+      OPS_API_KEY: ${OPS_API_KEY:?required and must differ from API_KEY}
+
+      # Taken from .env if present, otherwise this default. Safe to interpolate
+      # because the value is the SAME on the host and in the container:
+      # ./data/vending.db, which is where the durable volume below is mounted.
+      # Contrast OPERATOR_BASE_URL, which must differ between the two and is
+      # therefore NOT interpolated.
+      DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:///./data/vending.db}
+
+      # Reach the operator over the compose network, by service name.
+      #
+      # Deliberately NOT ${OPERATOR_BASE_URL:-...}: compose auto-loads .env from
+      # this directory for substitution, and .env sets OPERATOR_BASE_URL to
+      # localhost:8080 for running outside a container. Interpolating it here
+      # would point the container at ITSELF - every vend would get
+      # connect_refused and be refunded, with nothing obviously wrong.
+      OPERATOR_BASE_URL: http://operator:8080
+      # A background TCP probe, so the logs say when the operator came up. It
+      # runs off the startup path and never delays this service listening.
+      OPERATOR_READY_TIMEOUT_SECONDS: "30"
+
+      # The gateway's budget, and how much of it we spend before answering.
+      GATEWAY_BUDGET_SECONDS: "8"
+      SUBSCRIBER_DEADLINE_SECONDS: "6"
+      # Longer than the deadline on purpose: the call continues detached after
+      # the subscriber has been answered.
+      OPERATOR_TIMEOUT_SECONDS: "10"
+
+      RECONCILER_ENABLED: "true"
+      RECONCILE_INTERVAL_SECONDS: "15"
+      RECONCILE_STUCK_AFTER_SECONDS: "30"
+      RECONCILE_MAX_ATTEMPTS: "8"
+
+      # One JSON object per line, for whatever indexes logs. To read them
+      # directly:  COMPOSE_LOG_FORMAT=text docker compose up
+      LOG_FORMAT: ${COMPOSE_LOG_FORMAT:-json}
+      LOG_LEVEL: ${COMPOSE_LOG_LEVEL:-INFO}
+    volumes:
+      # The ledger must outlive the container. A vend left UNKNOWN when the
+      # process died still has an agent's money in suspense, and reconciliation
+      # can only find it if the database is still there on the next boot.
+      - vending-data:/app/data
+    networks: [airtime]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+networks:
+  airtime:
+
+volumes:
+  vending-data:
