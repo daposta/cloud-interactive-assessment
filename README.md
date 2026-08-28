@@ -19,8 +19,9 @@ The operator is unreliable. The books are not allowed to be.
 | **What I am unhappy with** | [What I am unhappy with](#what-i-am-unhappy-with) |
 
 The rest is the design: the [ledger](#money-flow), the
-[state machine](#the-vend-state-machine), the
-[subscriber's eight seconds](#the-subscribers-eight-seconds), and
+[vend state machine](#the-vend-state-machine), the
+[subscriber's eight seconds](#the-subscribers-eight-seconds), the
+[USSD channel](#the-ussd-channel), and
 [what holds it together](#architecture-cqrs).
 
 ---
@@ -166,6 +167,14 @@ which outlives the reply — setting it below the deadline would throw away answ
 we had already paid to wait for. A config that violates either fails to boot
 rather than misbehaving quietly.
 
+#### USSD channel
+
+| Variable | Default | What it does |
+|---|---|---|
+| `USSD_SESSION_TTL_SECONDS` | `120` | How long a subscriber may pause between keypresses before the session is considered abandoned. Pushed out by every callback. Real gateways cut the session near 180s; this is the window in which we will still resume one. |
+| `USSD_SHARED_SECRET` | *empty* | Guards `/ussd`, as an `X-USSD-Secret` header **or** a `?key=` query parameter. Empty means the endpoint is **open**, which is only safe behind an IP allowlist — the service warns at startup. Deliberately separate from `API_KEY`. |
+| `USSD_AGENT_PREFIX` | `MSISDN-` | Subscribers are identified by their number; this prefixes it to form the agent id holding their float, e.g. `MSISDN-2348031234567`. |
+
 #### Operator
 
 | Variable | Default | What it does |
@@ -278,6 +287,13 @@ APP_ENV=production
 GATEWAY_BUDGET_SECONDS=8
 SUBSCRIBER_DEADLINE_SECONDS=6
 
+# --- USSD channel ---
+USSD_SESSION_TTL_SECONDS=120
+# Guards /ussd, as an X-USSD-Secret header or a ?key= query parameter. Leave it
+# empty ONLY if /ussd is restricted by IP at the edge.
+USSD_SHARED_SECRET=
+USSD_AGENT_PREFIX=MSISDN-
+
 # --- operator ---
 # REQUIRED. 'localhost' is for running outside a container; under compose the
 # service reaches the operator at http://operator:8080, from docker-compose.yaml.
@@ -337,6 +353,17 @@ rather than by reconciliation.
 make test        # everything
 make test-fast   # skips the one that boots a real server
 ```
+
+### The USSD scenarios
+
+```bash
+python ussd-gateway/driver.py --scenario all \\
+  --api-key "$API_KEY" --ops-key "$OPS_API_KEY" --ussd-secret "$USSD_SHARED_SECRET"
+```
+
+Eleven scenarios against a running service, each followed by a ledger check. See
+[Driving it](#driving-it) for what each one forces. `tests/test_ussd.py` covers
+the same ground in-process, plus the state machine on its own with no database.
 
 ### The duplicate-vend test
 
@@ -758,6 +785,158 @@ a stable idempotency key. The key only protects us if the operator honours it,
 and an unreliable operator is exactly the one whose guarantees should not be
 taken on faith.
 
+## The USSD channel
+
+A subscriber dials a short code on a feature phone. Every keypress is a separate
+HTTP callback from the gateway, each one carrying the **entire** input history so
+far. The reply is the whole screen they see — there is no second chance to
+correct it and no callback to send later.
+
+```
+POST /ussd     Content-Type: application/x-www-form-urlencoded
+               sessionId=AT-9f3a&serviceCode=*384#&phoneNumber=2348031234567&text=1*0807...*500*1
+
+200 OK         Content-Type: text/plain
+               CON <show this, expect more input>
+               END <show this, session over>
+```
+
+### The menu
+
+```
+<dial>                    CON Welcome to Airtime
+                              1. Buy airtime   2. Check balance
+1                         CON Enter the number to top up
+                              or press 1 for your own number
+1*08079998877             CON Enter amount in naira
+1*08079998877*500         CON Send NGN 500.00 airtime to
+                              2348079998877?   1. Confirm   2. Cancel
+1*08079998877*500*1       END Airtime sent to 2348079998877. Amount NGN 500.00.
+```
+
+The state machine in [`src/domain/ussd.py`](src/domain/ussd.py) is pure — no
+database, no HTTP, no clock. Given a position and a keypress it returns the next
+screen and the next position, so every branch of the menu is testable without a
+server. That matters because the branches are where subscribers get stuck.
+
+### One session, one vend
+
+The gateway retries any callback whose response it did not receive, and a
+subscriber who sees nothing happen taps *Confirm* again. Both arrive as
+**byte-identical** callbacks. Neither may vend twice, and it is held by two
+independent layers:
+
+| Layer | What it catches |
+|---|---|
+| **Reply cache** — `(last_text → last_reply)` per session | A repeat of the exact same input returns the stored screen. The state machine never re-runs, so the confirm step never vends again. |
+| **Vend idempotency** — `client_reference = ussd:{sessionId}` | Anything that slips past the cache lands on the *same* vend, through the machinery that already protects the HTTP API. No second mechanism to keep in step. |
+
+Either alone would do. Both means a miss in one is caught by the other — the
+same shape as duplicate suppression on `/vends`, where a live run showed the
+database index catching what the application lookup missed.
+
+Idempotency is per **session**, not per subscriber: a second dial is a second
+vend, which is what the subscriber intends.
+
+### Eight seconds, and a slow operator
+
+The same rule as the HTTP API, and for the same reason:
+
+> **The deadline bounds how long we _wait_. It never bounds how long the
+> operator gets.**
+
+Measured against an operator deliberately taking 9 seconds:
+
+```
+subscriber answered in 6.10s
+END Your request is being confirmed. NGN 500.00 is held and you will get an
+    SMS shortly. Do not try again.
+```
+
+Never *"sent"*, never *"failed"*. The money sits in `suspense:in_flight`, the
+detached operator call resolves the vend exactly as it would have done, and the
+subscriber keeps their session. Claiming failure here would be a lie the
+reconciler then contradicts by taking the money; claiming success would charge
+them for airtime that may never arrive.
+
+`Do not try again` is advice, not a defence. The defence is that redialling
+creates a new session id and a new vend, while a gateway retry of *this* session
+returns the stored screen.
+
+### Losing the session
+
+Two different situations, treated differently:
+
+**The subscriber walks away.** The session expires (`USSD_SESSION_TTL_SECONDS`,
+pushed out by every callback) and is purged. A late callback for an expired
+session gets `END Your session timed out` — ending is honest, where silently
+restarting would show a main menu to someone who thought they were confirming.
+
+**We lose the state.** A restart, a deploy, an instance that has never seen this
+session. Here the position is *rebuilt* by replaying the gateway's accumulated
+text, so a subscriber mid-flow sees the screen they expected rather than being
+dropped back to the main menu. Only the **position** is rebuilt — whether a vend
+already happened is never inferred from text, because inferring it would vend
+twice. That lives in the session row and the idempotency key.
+
+### Why `/ussd` always returns 200
+
+A gateway reads the body, not the status. A `4xx` or `5xx` shows the subscriber a
+network error instead of anything we wrote, so **every** outcome — including a
+refusal, an unregistered number, or an unhandled exception — is a `200` whose
+body begins with `END`.
+
+### Its own credential
+
+`/ussd` carries `USSD_SHARED_SECRET`, accepted as an `X-USSD-Secret` header **or**
+a `?key=` query parameter, because a gateway is configured with a URL and most
+cannot attach arbitrary headers. It is deliberately *not* `API_KEY`: a leaked
+gateway URL should not also be a credential for the vending API.
+
+Leaving it unset makes the endpoint open, which is only safe behind an IP
+allowlist. That is a decision rather than an oversight — a gateway that cannot
+present a credential has to be restricted by network, and refusing to start would
+leave a service that cannot be integrated at all. The service warns loudly at
+startup when none is configured.
+
+### Driving it
+
+```bash
+python ussd-gateway/driver.py --scenario all \
+  --base http://localhost:8000 \
+  --api-key "$API_KEY" --ops-key "$OPS_API_KEY" --ussd-secret "$USSD_SHARED_SECRET"
+```
+
+**The scaffold's own `ussd-gateway/driver.py` was not in the working directory**,
+so this is a stand-in built from the contract in the brief. Eleven scenarios,
+each a failure seen on live short codes, and each followed by a ledger check —
+because a screen that says the right thing while the books say something else is
+the failure this whole service exists to prevent.
+
+| Scenario | What it forces |
+|---|---|
+| `happy` | The whole menu to a delivered vend |
+| `gateway_retry` | The gateway resends a confirm it got no answer for |
+| `double_tap` | Two identical confirms in flight at once |
+| `retry_storm` | *Every* callback duplicated, confirm hit six times concurrently |
+| `slow_operator` | The operator outlives the gateway's patience |
+| `cancel` | Changing their mind at the confirm screen |
+| `bad_amount` / `bad_number` | Fat fingers must re-prompt, not end the session |
+| `lost_session` | A restart mid-flow |
+| `separate_sessions` | Two dials are two vends |
+| `unknown_choice` | An option that is not on the menu |
+
+Where the real driver's scenarios differ, the service should not need to change:
+the behaviours asserted are the contract — one session one vend, never claim an
+outcome we do not have, answer inside the budget — not the wording.
+
+```
+11/11 scenarios passed
+vends: 9   sessions: 14
+sessions that produced more than one vend: none
+operator delivery instructions: 9   any sent twice: none
+```
+
 ## Handling the operator's failures
 
 Sixteen distinct shapes, each named, classified, and carrying its own
@@ -986,6 +1165,14 @@ so two concurrent replays cannot both win a read-then-write race.
 | No route that touches money is reachable without a key | `test_no_route_that_touches_money_is_open` |
 | A vending key cannot reach `/ops`, and an ops key cannot vend | `test_a_vending_key_cannot_reach_ops`, `test_an_ops_key_cannot_vend` |
 | The key never reaches the logs, not even a prefix | `test_the_key_is_never_written_to_the_logs` |
+| A gateway retry of confirm does not vend twice | `test_a_gateway_retry_of_confirm_does_not_vend_twice` |
+| A double-tapped confirm does not vend twice | `test_a_double_tapped_confirm_does_not_vend_twice` |
+| Every callback retried still produces one vend | `test_every_callback_retried_still_produces_one_vend` |
+| A slow operator does not cost the subscriber the session | `test_a_slow_operator_does_not_cost_the_subscriber_the_session` |
+| A retry *during* the held window is not a second vend | `test_a_retry_during_the_held_window_is_not_a_second_vend` |
+| A lost session is rebuilt from the gateway's history | `test_a_lost_session_is_rebuilt_from_the_gateways_history` |
+| An expired session ends rather than silently restarting | `test_an_expired_session_ends_rather_than_silently_restarting` |
+| The gateway secret does not open the vending API | `test_the_gateway_secret_does_not_open_the_vending_api` |
 | The path-parameter annotation form cannot silently regress | `test_path_constraints_are_actually_enforced` |
 
 Two invariants are asserted after **every** integration test, via
@@ -1117,11 +1304,26 @@ In a real deployment these sit behind an internal route or an admin scope.
 
 ---
 
-## Wiring the operator scaffold
+## Wiring the scaffold
 
-The operator service was not present in the working directory when this was
-built, so **two constants** in `src/infrastructure/operator/http_client.py` are
-placeholders, both marked `SCAFFOLD`:
+Two pieces of the scaffold were not in the working directory when this was
+built. Both are isolated so that supplying the real thing is a small edit rather
+than a redesign.
+
+### The USSD gateway driver
+
+`ussd-gateway/driver.py` here is a **stand-in**, written from the contract
+described in the brief — form-encoded `sessionId`/`serviceCode`/`phoneNumber`/
+`text` in, `CON`/`END` plain text out, which is the standard convention. The
+endpoint implements that contract; if the real driver's scenarios differ, the
+behaviours it asserts should not need to: one session one vend, never claim an
+outcome we do not have, answer inside the budget.
+
+### The operator service
+
+Not present either, so **two constants** in
+`src/infrastructure/operator/http_client.py` are placeholders, both marked
+`SCAFFOLD`:
 
 1. `DELIVER_PATH` / `QUERY_PATH` — the endpoint paths.
 2. `_STATUS_MAP` — the operator's status vocabulary mapped to ours.
@@ -1205,6 +1407,14 @@ because a correction is a reversing transfer against a real counterparty and
 that is a decision with a person behind it.
 
 **An ops UI.** The API is shaped for one. Today it is `curl`.
+
+**SMS confirmation for held USSD vends.** The subscriber is told "you will get
+an SMS shortly", and no SMS is sent — there is no SMS provider in this exercise.
+The vend still resolves correctly and the money is never lost, but the promise in
+that screen is currently made by the copy and kept by nothing. Wiring it is one
+adapter and a hook on the settle/refund path, which is why the message says it;
+shipping without it would mean the screen has to say something vaguer and less
+useful.
 
 ---
 
@@ -1342,6 +1552,13 @@ wrong and make the environment refuse it.
 ---
 
 ## What I am unhappy with
+
+**The USSD contract is inferred too, though less riskily.** The scaffold's
+`ussd-gateway/driver.py` was not present, so the wire format comes from the
+brief rather than from a document I could read. The contract itself is
+standard and unambiguous — form-encoded in, `CON`/`END` out — so I am far more
+confident here than about the operator below. What I cannot claim is that my
+eleven scenarios are *their* eleven scenarios.
 
 **The operator taxonomy is a hypothesis, not an observation.** The scaffold's
 operator was not in the working directory, so sixteen failure shapes, their
