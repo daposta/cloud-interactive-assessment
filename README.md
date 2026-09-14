@@ -15,7 +15,6 @@ The operator is unreliable. The books are not allowed to be.
 | **The operator's failure modes, and how each is handled** | [Handling the operator's failures](#handling-the-operators-failures) |
 | **What I deliberately did not build** | [What I deliberately did not build](#what-i-deliberately-did-not-build) |
 | **Two more weeks, in priority order** | [Two more weeks](#two-more-weeks-in-priority-order) |
-| **Where I used AI tooling, and what it got wrong** | [AI tooling](#ai-tooling-and-what-it-got-wrong) |
 | **What I am unhappy with** | [What I am unhappy with](#what-i-am-unhappy-with) |
 
 The rest is the design: the [ledger](#money-flow), the
